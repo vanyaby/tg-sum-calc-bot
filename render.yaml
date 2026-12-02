@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: kazikornbot
+    runtime: python
+    plan: free              # 750 ч/мес, без карты
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py --webhook
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false         # значение вводится в дашборде Render, в git не попадает
+      - key: WEBHOOK_SECRET
+        generateValue: true # Telegram будет присылать его в заголовке
+      - key: PYTHON_VERSION
+        value: "3.11.9"

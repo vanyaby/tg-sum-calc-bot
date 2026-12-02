@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+token.txt
+*.log
+.env
+.venv/
+.idea/
+.vscode/
+
+*.log.prev*
+bot.log*

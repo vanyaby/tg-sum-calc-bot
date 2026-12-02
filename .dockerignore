@@ -1,0 +1,6 @@
+token.txt
+*.log
+.git
+__pycache__
+.venv
+.env
