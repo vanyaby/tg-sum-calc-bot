@@ -1,2 +1,2 @@
-# Зависимостей нет: бот работает на стандартной библиотеке Python 3.9+.
-# Файл нужен хостингам (Render и др.), чтобы опознать проект как Python-сервис.
+# No third-party dependencies: the bot uses only the Python standard library (3.9+).
+# This file exists so hosting platforms recognise the project as a Python service.

@@ -1,4 +1,4 @@
-# Образ для любого контейнерного хостинга (Oracle Cloud, VPS, Fly, HF Spaces).
+# Image for any container hosting (Bothost, Oracle Cloud, VPS, Fly, HF Spaces).
 FROM python:3.11-slim
 
 WORKDIR /app
@@ -12,6 +12,6 @@ ENV PORT=8080 \
 
 EXPOSE 8080
 
-# На VM удобнее long polling (не нужен домен и TLS).
-# Для хостинга с HTTPS-доменом: docker run -e WEBHOOK_URL=https://… … bot.py --webhook
+# Default: long polling (no domain or TLS needed).
+# For a host with an HTTPS domain, run: python bot.py --webhook (set WEBHOOK_URL).
 CMD ["python", "-u", "bot.py"]
