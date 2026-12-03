@@ -58,6 +58,9 @@ NUMBER = r"(?:\d+(?:[.,]\d+)?|[.,]\d+)"
 _NUMBER_RE = re.compile(rf"^{NUMBER}$")
 _SUM_TOKEN_RE = re.compile(rf"^-?{NUMBER}(?:[+-]{NUMBER})+$")
 _TERM_RE = re.compile(rf"[+-]?{NUMBER}")
+# курс, за которым без пробела идут вычитания: «50», «50-359.0», «50-300+200-10,5»
+_RATE_TOKEN_RE = re.compile(rf"^({NUMBER})((?:-{NUMBER}(?:\+{NUMBER})*)*)$")
+_MINUS_ITEM_RE = re.compile(rf"-({NUMBER}(?:\+{NUMBER})*)")
 
 # Обычный пробел между тысячами НЕ склеиваем: «500+500 50 300+300 20» — это две пары,
 # и «50 300» здесь не пятьдесят тысяч. Неразрывный пробел (из копипаста) склеиваем.
@@ -90,10 +93,19 @@ class TelegramError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Group:
-    """Одна пара «сумма курс»."""
+    """
+    Одна часть запроса: пара «сумма курс» (sign=+1), вычитаемые заявки
+    «-заявки курс» (sign=-1) или вычитаемая сумма в USDT (usdt=True, rate=1).
+    """
 
     terms: tuple[Decimal, ...]
     rate: Decimal
+    sign: int = 1
+    usdt: bool = False
+
+    @property
+    def value(self) -> Decimal:
+        return self.sign * sum(self.terms, Decimal(0)) / self.rate
 
 
 @dataclasses.dataclass(frozen=True)
@@ -133,6 +145,11 @@ def parse_query(raw: str) -> ParsedQuery:
     Правила: первое число-выражение — сумма слагаемых через «+»/«-»,
     следующее за ним число — курс. Дальше можно добавить ещё пары
     «сумма курс» — их результаты сложатся. Лишние слова вокруг игнорируются.
+
+    Сразу за курсом (без пробела) «-X» вычитает из итога:
+      «50-359.0», «50-359,25» — число с дробной частью: сумма в USDT, как есть;
+      «50-300+200»            — заявки по тому же курсу (50);
+      «50-300+200 40»         — заявки по своему курсу (40), если он идёт следом.
     """
     text = (raw or "").strip()
     if not text:
@@ -159,29 +176,60 @@ def parse_query(raw: str) -> ParsedQuery:
 
     groups: list[Group] = []
     term_count = 0
-    while index is not None:
-        parts = _TERM_RE.findall(tokens[index])
+
+    def take_terms(expr: str) -> tuple[Decimal, ...]:
+        nonlocal term_count
+        parts = _TERM_RE.findall(expr)
         term_count += len(parts)
         if term_count > MAX_TERMS:
             raise QueryError(f"Слишком много слагаемых (максимум {MAX_TERMS}).")
-        terms = tuple(_to_decimal(p) for p in parts)
+        return tuple(_to_decimal(p) for p in parts)
+
+    def read_rate(token: str) -> tuple[Decimal, list[str]]:
+        """«50-300+200-359.0» -> (50, ["300+200", "359.0"])."""
+        match = _RATE_TOKEN_RE.match(token)
+        # «1 000+200 50» -> сумма «1», а «курс» «000+200»: это тысячи через пробел
+        if not match or re.match(r"^0\d{2}(?!\d)", token):
+            raise QueryError(THOUSANDS_HINT)
+        rate = _to_decimal(match.group(1))
+        if rate <= 0:
+            raise QueryError("Курс должен быть больше нуля.")
+        return rate, _MINUS_ITEM_RE.findall(match.group(2))
+
+    while index is not None:
+        terms = take_terms(tokens[index])
 
         rate_index = next_numeric(index + 1)
         if rate_index is None:
             if not groups:
                 raise QueryError("Не указан курс.")
             raise QueryError(f"Не указан курс для {tokens[index]}.")
-        rate_token = tokens[rate_index]
-        # «1 000+200 50» -> сумма «1», а «курс» «000+200»: это тысячи через пробел
-        if not _NUMBER_RE.match(rate_token) or re.match(r"^0\d{2}(?!\d)", rate_token):
-            raise QueryError(THOUSANDS_HINT)
-        rate = _to_decimal(rate_token)
-        if rate <= 0:
-            raise QueryError("Курс должен быть больше нуля.")
+        rate, minus_items = read_rate(tokens[rate_index])
         groups.append(Group(terms=terms, rate=rate))
 
+        # вычитания после курса; последние заявки могут взять свой курс из следующего числа
+        last = rate_index
+        while minus_items:
+            pending: tuple[Decimal, ...] | None = None
+            for i, item in enumerate(minus_items):
+                item_terms = take_terms(item)
+                if len(item_terms) == 1 and re.search(r"[.,]", item):
+                    groups.append(Group(terms=item_terms, rate=Decimal(1), sign=-1, usdt=True))
+                elif i == len(minus_items) - 1:
+                    pending = item_terms
+                else:
+                    groups.append(Group(terms=item_terms, rate=rate, sign=-1))
+            minus_items = []
+            if pending is None:
+                break
+            nxt = last + 1
+            if nxt < len(tokens) and _RATE_TOKEN_RE.match(tokens[nxt]):
+                rate, minus_items = read_rate(tokens[nxt])  # свой курс для этих заявок
+                last = nxt
+            groups.append(Group(terms=pending, rate=rate, sign=-1))
+
         # следующая пара начинается сразу за курсом; слова между ними — конец запроса
-        nxt = rate_index + 1
+        nxt = last + 1
         index = nxt if nxt < len(tokens) and is_numeric(tokens[nxt]) else None
     return ParsedQuery(groups=tuple(groups))
 
@@ -201,6 +249,21 @@ def format_number(value: Decimal) -> str:
     return text.replace(".", OUT_DECIMAL_SEP)
 
 
+def _usdt_text(value: Decimal) -> str:
+    """359 -> '359.0': дробная часть показывает, что это USDT."""
+    text = format_number(value)
+    return text if OUT_DECIMAL_SEP in text else f"{text}{OUT_DECIMAL_SEP}0"
+
+
+def _group_text(g: Group) -> str:
+    """Скобки одной части ответа: «(500,500) (50)», «(-300,200) (40)», «(-359.0)»."""
+    if g.usdt:
+        return f"(-{_usdt_text(g.terms[0])})"
+    terms = TERMS_SEP.join(format_number(t) for t in g.terms)
+    sign = "-" if g.sign < 0 else ""
+    return f"({sign}{terms}) ({format_number(g.rate)})"
+
+
 def make_answer(query: ParsedQuery) -> Answer:
     if any(g.rate <= 0 for g in query.groups):
         raise QueryError("Курс должен быть больше нуля.")
@@ -208,7 +271,7 @@ def make_answer(query: ParsedQuery) -> Answer:
     with localcontext() as ctx:
         ctx.prec = 50
         # складываем точные значения и округляем только итог
-        exact = sum((sum(g.terms, Decimal(0)) / g.rate for g in query.groups), Decimal(0))
+        exact = sum((g.value for g in query.groups), Decimal(0))
         try:
             result = exact.quantize(Decimal(1).scaleb(-DECIMALS), rounding=ROUND_HALF_UP)
             if result == 0 and exact != 0:
@@ -219,16 +282,14 @@ def make_answer(query: ParsedQuery) -> Answer:
             result = exact
 
     result_text = format_number(result)
-    groups_text = " ".join(
-        f"({TERMS_SEP.join(format_number(t) for t in g.terms)}) ({format_number(g.rate)})"
-        for g in query.groups
-    )
     head = f"<code>{result_text}</code>" if TAP_TO_COPY else result_text
-    text = f"({head}) {groups_text}"
-    formula = " + ".join(
-        f"{format_number(sum(g.terms, Decimal(0)))} ÷ {format_number(g.rate)}"
-        for g in query.groups
-    )
+    text = " ".join([f"({head})"] + [_group_text(g) for g in query.groups])
+
+    formula = ""
+    for g in query.groups:
+        amount = format_number(sum(g.terms, Decimal(0)))
+        part = amount if g.usdt else f"{amount} ÷ {format_number(g.rate)}"
+        formula = part if not formula else f"{formula} {'−' if g.sign < 0 else '+'} {part}"
 
     return Answer(
         text=text,
@@ -305,6 +366,10 @@ def help_text(username: str) -> str:
         "• слагаемые — через <b>+</b> или <b>-</b>: <code>100+200-50</code>,\n"
         "• тысячи — слитно: <code>1000</code>, не <code>1 000</code>,\n"
         "• несколько пар «сумма курс» складываются: <code>500+500 50 300 30</code> → 30,\n"
+        "• вычесть — минус сразу после курса:\n"
+        "   <code>50-359.0</code> или <code>50-359,25</code> — сумму в USDT (с точкой/запятой),\n"
+        "   <code>50-300+200</code> — заявки по тому же курсу,\n"
+        "   <code>50-300+200 40</code> — заявки по курсу 40,\n"
         "• курс — одно число через пробел после суммы,\n"
         "• в личке можно без @,\n"
         f"• в любом чате наберите <code>@{username}</code> в строке ввода — "

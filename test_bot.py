@@ -220,6 +220,64 @@ class PairsTests(unittest.TestCase):
         self.assertEqual(result["description"], "1000 ÷ 50 + 300 ÷ 30")
 
 
+class MinusAfterRateTests(unittest.TestCase):
+    """После курса без пробела «-»: вычесть USDT (число с дробной частью) или заявки."""
+
+    def answer(self, query):
+        return bot.make_answer(bot.parse_query(query))
+
+    def test_minus_usdt_dot_zero(self):
+        a = self.answer("500+500+2500 50-359.0")
+        self.assertEqual(a.copy_text, "-289")
+        self.assertEqual(a.text, "(<code>-289</code>) (500,500,2500) (50) (-359.0)")
+
+    def test_minus_usdt_with_cents(self):
+        self.assertEqual(self.answer("500+500+2500 50-359.25").copy_text, "-289.25")
+        self.assertEqual(self.answer("500+500+2500 50-359,25").copy_text, "-289.25")
+
+    def test_minus_orders_same_rate(self):
+        a = self.answer("500+500+2500 50-300+200")
+        self.assertEqual(a.copy_text, "60")
+        self.assertEqual(a.text, "(<code>60</code>) (500,500,2500) (50) (-300,200) (50)")
+
+    def test_minus_orders_other_rate(self):
+        a = self.answer("500+500+2500 50-300+200 40")
+        self.assertEqual(a.copy_text, "57.5")
+        self.assertEqual(a.text, "(<code>57.5</code>) (500,500,2500) (50) (-300,200) (40)")
+
+    def test_minus_orders_then_usdt(self):
+        self.assertEqual(self.answer("500+500+2500 50-300 40-359.0").copy_text, "-296.5")
+
+    def test_two_minuses_in_one_token(self):
+        # 70 - 300/50 - 359 = -295
+        self.assertEqual(self.answer("500+500+2500 50-300-359.0").copy_text, "-295")
+
+    def test_spaces_around_minus(self):
+        self.assertEqual(self.answer("500+500+2500 50 - 359.0").copy_text, "-289")
+
+    def test_with_pairs(self):
+        # 1000/50 + 300/30 - 100/40 = 20 + 10 - 2.5
+        self.assertEqual(self.answer("500+500 50 300 30-100 40").copy_text, "27.5")
+
+    def test_next_pair_after_minus_keeps_rate(self):
+        # 1000/50 - 100/50 + 1500/30 = 20 - 2 + 50
+        self.assertEqual(self.answer("500+500 50-100 1000+500 30").copy_text, "68")
+
+    def test_trailing_minus_while_typing(self):
+        self.assertEqual(self.answer("500+500 50-").copy_text, "20")
+
+    def test_minus_rate_zero(self):
+        with self.assertRaises(bot.QueryError):
+            bot.parse_query("500 50-300 0")
+
+    def test_inline_formula(self):
+        a = self.answer("500+500+2500 50-300+200 40-359.0")
+        self.assertEqual(a.formula, "3500 ÷ 50 − 500 ÷ 40 − 359")
+
+    def test_old_minus_inside_sum_unchanged(self):
+        self.assertEqual(self.answer("100+200-50 5").copy_text, "50")
+
+
 class FormatTests(unittest.TestCase):
     def test_tiny_result_not_zero(self):
         answer = bot.make_answer(bot.parse_query("0,001 1000"))
